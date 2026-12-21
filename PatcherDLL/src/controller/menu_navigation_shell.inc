@@ -633,8 +633,20 @@ local function FormAdjust(item, dir, wrap)
 		local range = el.maxValue - el.minValue
 		local step = range / 20
 		if (range >= 20) then step = math.max(1, math.floor(step)) end
-		el.selValue = Form_ClampValue((el.selValue or el.minValue) + dir * step, el.minValue, el.maxValue)
-		FormChanged(item)
+		-- Screens that store a whole-number setting (Joystick Sensitivity, Dead Zone: 0..10) round the slider
+		-- back, so one step down snapped back to the same value while one step up rounded up. Keep stepping
+		-- until the screen's value really changes.
+		local old = el.selValue or el.minValue
+		local tries = 0
+		local target
+		repeat
+			tries = tries + 1
+			target = Form_ClampValue(old + dir * step * tries, el.minValue, el.maxValue)
+			el.selValue = target
+			if (el.fnChanged) then el.fnChanged(item.form, el) end
+		until ((el.selValue ~= old) or (target == el.minValue) or (target == el.maxValue) or (tries >= 20))
+		Form_SetValues(item.form)
+		sound("shell_select_change")
 	elseif (el.control == "radio") then
 		local grp = item.form.radiobuttons[item.tag]
 		local n = table.getn(grp)

@@ -260,10 +260,80 @@ static int __cdecl lua_pad_mute(lua_State* L)
    return 1;
 }
 
+// =============================================================================
+// Paused under the team select
+//
+// Alt-tab while a map loads, click back in, and A (and the mouse) does nothing
+// on the team select until a second alt-tab; up/down still move the highlight.
+// RE (Steam): the team select's Accept is C++, SpawnDisplay::Update 0x0042A6B0
+// mode 0 (GUIInputs Accept, then ifs_sideselect%d.CurButton via 0x005CBC00),
+// and the game update skips it while GameLoop::sPauseMode (0x01E5605E) is set
+// in single player (0x005326C1: only the pause menu updates). The stuck game
+// reads sPauseMode 1 with no pause menu: the focus-loss path 0x006174E0 calls
+// the pause menu toggle 0x00616710 AND Pause directly, and the toggle does
+// nothing while its 0.25 s cooldown runs or while it thinks the menu is up, so
+// the pause can land with no menu to resume it. The second alt-tab worked
+// because it opened the pause menu, whose Resume unpauses.
+// Repair: team select up (SpawnDisplay mode 0), single player, paused, no
+// pause menu, for 1 s: Unpause.
+// =============================================================================
+namespace pausefix {
+   constexpr uintptr_t kPauseFlag    = 0x01E5605E;   // GameLoop::sPauseMode
+   constexpr uintptr_t kPauseMenus   = 0x007E8EEC;   // -> per-player pause menu state
+   constexpr uint32_t  kMenuShown    = 0x18;         // byte
+   constexpr uintptr_t kSpawnDisplay = 0x01F9AE5C;   // -> SpawnDisplay (0x00429A20)
+   constexpr uint32_t  kSpawnMode    = 0x18;         // 0 = team select
+   constexpr uintptr_t kSinglePlayer = 0x006165A0;   // bool(): not a network game
+   constexpr uintptr_t kUnpause      = 0x005334E0;
+}
+
+static double now_seconds();
+
+static int pause_flag_now()
+{
+   __try { return *(uint8_t*)resolve(pausefix::kPauseFlag); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+static int pause_menu_shown()
+{
+   __try {
+      uint8_t* menus = *(uint8_t**)resolve(pausefix::kPauseMenus);
+      return menus ? menus[pausefix::kMenuShown] : -1;
+   } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+static int spawn_mode_now()
+{
+   __try {
+      uint8_t* sd = *(uint8_t**)resolve(pausefix::kSpawnDisplay);
+      return sd ? *(int*)(sd + pausefix::kSpawnMode) : -1;
+   } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
+// Runs from every menu screen's Update (PollTriggers), so also on the team select while the game is paused.
+static void paused_team_select_repair()
+{
+   if (g_build != GameBuild::Steam) return;
+   static double since = 0.0;
+   const double now = now_seconds();
+   bool stuck = false;
+   __try {
+      stuck = pause_flag_now() == 1 && pause_menu_shown() == 0 && spawn_mode_now() == 0
+              && ((bool(__cdecl*)())resolve(pausefix::kSinglePlayer))();
+   } __except (EXCEPTION_EXECUTE_HANDLER) { stuck = false; }
+   if (!stuck) { since = 0.0; return; }
+   if (since == 0.0) { since = now; return; }
+   if (now - since < 1.0) return;
+   since = 0.0;
+   install_log("[PauseFix] the game was left paused under the team select with no pause menu: unpaused");
+   ((void(__cdecl*)())resolve(pausefix::kUnpause))();
+}
+
 // GameExt_PadTriggers() -> lt, rt as 1/0, with hysteresis so a resting finger
 // does not chatter.
 static int __cdecl lua_pad_triggers(lua_State* L)
 {
+   paused_team_select_repair();   // every menu screen calls this each frame (menu_navigation_shell.inc PollTriggers)
    static bool ltOn = false, rtOn = false;
    float lt = 0.0f, rt = 0.0f;
    if (!s_padMuted) read_triggers(lt, rt);
